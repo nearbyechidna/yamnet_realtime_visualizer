@@ -730,7 +730,7 @@ def sync_worker():
 state, worker = sync_worker()
 
 
-EXCLUDED_GRAPH_LABELS = {"Silence"}
+EXCLUDED_GRAPH_LABELS = {"Silence", "Inside, small room"}
 LINE_PALETTE = [
     "#e74c3c", "#3498db", "#2ecc71", "#f1c40f", "#9b59b6",
     "#1abc9c", "#e67e22", "#34495e", "#ff6b81", "#00cec9",

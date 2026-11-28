@@ -9,7 +9,7 @@
   "min_gap_between_events": 0.8,
   "priority": "max",
   "tags": "cat,warning,sound",
-  "input_gain": 13.5,
+  "input_gain": 16.5,
   "noise_reduction_enabled": false,
   "hop_seconds": 0.5,
   "analysis_window_seconds": 1.0,
