@@ -536,7 +536,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-st.title("Real-time Sound Event Detection")
+st.title("Real-time Cat Sound Detector")
+st.caption("Listens for meows with YAMNet, shows live sound predictions, and sends ntfy alerts when the meow-time threshold is met.")
 
 _cfg = load_config()
 for key in CONFIG_KEYS:
@@ -552,14 +553,14 @@ if "worker" not in st.session_state:
     st.session_state.worker = None
 
 with st.sidebar:
-    st.title("Controls")
+    st.title("Settings")
 
-    st.subheader("Playback Controls")
-    if st.button("Pause/Resume"):
+    st.subheader("Detector Controls")
+    if st.button("Pause/Resume Detection", help="Stop or resume microphone capture and detection."):
         st.session_state.is_running = not st.session_state.is_running
 
-    status_text = "🟢 Running" if st.session_state.is_running else "🔴 Paused"
-    st.write(f"Status: {status_text}")
+    status_text = "Running" if st.session_state.is_running else "Paused"
+    st.write(f"Detector status: {status_text}")
 
     st.subheader("Audio Input")
     input_devices = list_input_devices()
@@ -568,7 +569,13 @@ with st.sidebar:
         label_to_index = {label: device["index"] for label, device in zip(labels, input_devices)}
         current_index = st.session_state.selected_input_device
         current_label = next((label for label, index in label_to_index.items() if index == current_index), labels[0])
-        selected_label = st.selectbox("Input Device", labels, index=labels.index(current_label), key="input_device_select")
+        selected_label = st.selectbox(
+            "Microphone / Input Device",
+            labels,
+            index=labels.index(current_label),
+            key="input_device_select",
+            help="The audio device the detector listens to. Choose the microphone closest to the cat.",
+        )
         st.session_state.selected_input_device = label_to_index[selected_label]
     else:
         st.error("No audio input devices found")
@@ -578,7 +585,7 @@ with st.sidebar:
     st.session_state.noise_reduction_enabled = st.toggle(
         "Enable Noise Reduction",
         value=st.session_state.noise_reduction_enabled,
-        help="Toggle noise reduction processing on/off",
+        help="Uses DTLN to suppress steady background noise before detection. Helpful for fans/AC, but uses more CPU.",
     )
 
     st.session_state.input_gain = st.slider(
@@ -587,95 +594,120 @@ with st.sidebar:
         max_value=32.0,
         value=float(st.session_state.input_gain),
         step=0.5,
-        format="%f dB",
+        format="%.1f dB",
+        help="Boosts quiet microphone audio before YAMNet. Increase if meows are too quiet; watch for clipping on Microphone Level.",
     )
 
-    st.subheader("Sliding Window Settings")
+    st.subheader("Analysis Window")
     st.session_state.analysis_window_seconds = st.slider(
-        "Analysis Window (seconds)",
+        "Audio Clip Length (seconds)",
         min_value=1.0,
         max_value=3.0,
         value=float(st.session_state.analysis_window_seconds),
         step=0.1,
-        help="Length of audio fed to YAMNet each inference. Keep close to 1s to match YAMNet's native frame size.",
+        help="How many seconds of recent audio are analyzed each time. Keep near 1.0s for best YAMNet results.",
     )
     st.session_state.hop_seconds = st.slider(
-        "Hop / Overlap Step (seconds)",
+        "Check Frequency (seconds)",
         min_value=0.1,
         max_value=float(st.session_state.analysis_window_seconds),
         value=min(float(st.session_state.hop_seconds), float(st.session_state.analysis_window_seconds)),
         step=0.1,
-        help="How often a new inference runs. Smaller hop = more overlap = more CPU usage.",
+        help="How often a new check runs. Smaller values update more smoothly but use more CPU.",
     )
     overlap_pct = max(0.0, (1 - st.session_state.hop_seconds / st.session_state.analysis_window_seconds) * 100)
-    st.caption(f"Overlap: {overlap_pct:.0f}% — inference runs every {st.session_state.hop_seconds:.1f}s on the last {st.session_state.analysis_window_seconds:.1f}s of audio")
+    st.caption(
+        f"Runs every {st.session_state.hop_seconds:.1f}s on the last {st.session_state.analysis_window_seconds:.1f}s "
+        f"of audio ({overlap_pct:.0f}% overlap)."
+    )
 
-    st.subheader("Predictions Chart History")
-    st.caption(f"Showing the last {GRAPH_WINDOW_SECONDS:.0f} seconds")
+    st.subheader("Predictions Chart")
+    st.caption(f"The graph shows the last {GRAPH_WINDOW_SECONDS:.0f} seconds and only confidence ≥ 0.40.")
 
-    st.subheader("Notification Tuning")
-    st.session_state.cat_name = st.text_input("Cat Name", value=st.session_state.cat_name)
-    st.session_state.ntfy_topic = st.text_input("ntfy Topic", value=st.session_state.ntfy_topic)
+    st.subheader("Alert Settings")
+    st.session_state.cat_name = st.text_input(
+        "Cat Name",
+        value=st.session_state.cat_name,
+        help="Name used in ntfy notification titles and messages.",
+    )
+    st.session_state.ntfy_topic = st.text_input(
+        "ntfy Topic",
+        value=st.session_state.ntfy_topic,
+        help="Notification channel/topic name. Subscribe to this topic in the ntfy app to receive alerts.",
+    )
     st.session_state.cat_labels_text = st.text_area(
         "Trigger Labels (comma-separated)",
         value=st.session_state.cat_labels_text,
-        help="YAMNet class names counted as a cat meow event",
+        help="Exact YAMNet class names that count as cat meowing, separated by commas.",
     )
     st.session_state.cat_threshold = st.slider(
-        "Confidence Threshold",
+        "Cat Sound Confidence Threshold",
         min_value=0.01,
         max_value=1.00,
         value=float(st.session_state.cat_threshold),
         step=0.01,
+        help="Minimum confidence for a trigger label to count. Lower = more sensitive but more false positives.",
     )
     st.session_state.window_seconds = st.slider(
-        "Rolling Window (seconds)",
+        "Meow Counting Window (seconds)",
         min_value=10,
         max_value=900,
         value=int(st.session_state.window_seconds),
         step=10,
+        help="How far back meow time is counted. The required meow seconds must fit inside this window.",
     )
     st.session_state.trigger_meow_seconds = st.slider(
-        "Accumulated Meow Seconds Needed",
+        "Required Meow Time (seconds)",
         min_value=1,
         max_value=300,
         value=int(st.session_state.trigger_meow_seconds),
         step=1,
+        help="Total seconds of trigger-label detections needed before sending an ntfy alert.",
     )
     st.session_state.notify_cooldown_seconds = st.slider(
-        "Notification Cooldown (seconds)",
+        "Alert Cooldown (seconds)",
         min_value=5,
         max_value=3600,
         value=int(st.session_state.notify_cooldown_seconds),
         step=5,
+        help="Minimum time between ntfy alerts to avoid spam while the cat keeps meowing.",
     )
     st.session_state.min_gap_between_events = st.slider(
-        "Max Meow Gap (seconds)",
+        "Max Gap Between Meows (seconds)",
         min_value=0.1,
         max_value=5.0,
         value=float(st.session_state.min_gap_between_events),
         step=0.1,
-        help="Bridges short dropouts when measuring continuous meow time and throttles log entries.",
+        help="Short dropouts shorter than this still count as continuous meowing; it also spaces out log entries.",
     )
     priority_options = ["min", "low", "default", "high", "max"]
     current_priority = st.session_state.priority if st.session_state.priority in priority_options else "high"
-    st.session_state.priority = st.selectbox("ntfy Priority", options=priority_options, index=priority_options.index(current_priority))
-    st.session_state.tags = st.text_input("ntfy Tags", value=st.session_state.tags)
+    st.session_state.priority = st.selectbox(
+        "Notification Priority",
+        options=priority_options,
+        index=priority_options.index(current_priority),
+        help="ntfy priority level. Higher values can override Do Not Disturb on some devices.",
+    )
+    st.session_state.tags = st.text_input(
+        "Notification Tags",
+        value=st.session_state.tags,
+        help="Comma-separated ntfy emoji/tag shortcodes shown with the notification.",
+    )
 
     col1, col2 = st.columns(2)
     with col1:
-        if st.button("Save Settings"):
+        if st.button("Save Settings", help="Save these settings to cat_detector_config.json for the next launch."):
             save_config()
             st.success("Saved")
     with col2:
-        if st.button("Reset Meow Counters"):
+        if st.button("Reset Meow Counters", help="Clear accumulated meow time and the event log without changing settings."):
             st.session_state.worker_state.reset_detection()
             st.success("Reset")
 
 
 yamnet, yamnet_device = load_model()
 yamnet_classes = load_class_names()
-st.sidebar.success(f"YAMNet running on {yamnet_device}")
+st.sidebar.success(f"Model ready: YAMNet on {yamnet_device}")
 
 
 def sync_worker():
@@ -830,18 +862,19 @@ def build_current_predictions_html(snapshot):
     cfg = snapshot["config"]
     latest_scores = snapshot.get("latest_scores")
     pred_html = "<div style='font-family: inherit;'>"
-    pred_html += "<h3>Current Top Predictions</h3>"
+    pred_html += "<h3>Latest Sound Predictions</h3>"
+    pred_html += "<p style='color:#95a5a6;margin-top:-6px'>Confidence is 0–1; higher means the model is more certain.</p>"
     pred_html += (
-        f"<p><b>Meow time in window:</b> {snapshot['meow_seconds']:.1f} / {cfg.get('trigger_meow_seconds', 5)} "
-        f"seconds in last {cfg.get('window_seconds', 60)} seconds</p>"
+        f"<p><b>Meow time counted:</b> {snapshot['meow_seconds']:.1f} / {cfg.get('trigger_meow_seconds', 5)} "
+        f"seconds inside the last {cfg.get('window_seconds', 60)} seconds</p>"
     )
     pred_html += (
-        f"<p><b>Analysis window:</b> {cfg.get('analysis_window_seconds', ANALYSIS_WINDOW_SECONDS):.1f}s, "
-        f"hop {cfg.get('hop_seconds', HOP_SECONDS):.1f}s</p>"
+        f"<p><b>Audio settings:</b> {cfg.get('analysis_window_seconds', ANALYSIS_WINDOW_SECONDS):.1f}s clip, "
+        f"checked every {cfg.get('hop_seconds', HOP_SECONDS):.1f}s</p>"
     )
     trigger_labels = snapshot.get("trigger_labels", [])
-    pred_html += f"<p><b>Current trigger label:</b> {html.escape(snapshot['top_label'])} ({snapshot['top_score']:.3f})</p>"
-    pred_html += f"<p><b>Trigger labels:</b> {html.escape(', '.join(trigger_labels)) if trigger_labels else 'None'}</p>"
+    pred_html += f"<p><b>Top label right now:</b> {html.escape(snapshot['top_label'])} ({snapshot['top_score']:.3f})</p>"
+    pred_html += f"<p><b>Labels that count as meowing:</b> {html.escape(', '.join(trigger_labels)) if trigger_labels else 'None'}</p>"
 
     if latest_scores is None:
         pred_html += "<p>Waiting for first inference...</p>"
@@ -877,10 +910,10 @@ def live_dashboard():
 
     st.subheader("Live Status")
     cols = st.columns(4)
-    cols[0].metric("Detector", "Paused" if snapshot["paused"] else "Running")
-    cols[1].metric("Frames", snapshot["frames_processed"])
-    cols[2].metric("CPU", f"{snapshot['cpu_percent']:.1f}%")
-    cols[3].metric("Memory", f"{snapshot['memory_percent']:.1f}%")
+    cols[0].metric("Detector", "Paused" if snapshot["paused"] else "Running", help="Whether the microphone worker is currently running.")
+    cols[1].metric("Inferences", snapshot["frames_processed"], help="Number of audio checks run since the app started.")
+    cols[2].metric("CPU", f"{snapshot['cpu_percent']:.1f}%", help="Current CPU usage of this machine.")
+    cols[3].metric("Memory", f"{snapshot['memory_percent']:.1f}%", help="Current system memory usage.")
 
     gpu_stats = snapshot.get("gpu_stats")
     if gpu_stats:
@@ -895,8 +928,9 @@ def live_dashboard():
     db_width = min(100, max(0, (db_level + 60) * 100 / 60))
     st.markdown(
         "<div style='padding: 15px; background: rgba(52, 152, 219, 0.1); border-radius: 10px; margin-top: 10px;'>"
-        "<h4 style='margin: 0 0 10px 0; color: #ecf0f1;'>Input Level</h4>"
-        f"<div style='font-size: 2em; font-weight: bold; color: #3498db;'>{db_level:.1f} dB</div>"
+        "<h4 style='margin: 0 0 4px 0; color: #ecf0f1;'>Microphone Level</h4>"
+        "<div style='color:#95a5a6;font-size:12px;margin-bottom:8px'>RMS loudness in dBFS before input gain; 0 dBFS means clipping/full scale.</div>"
+        f"<div style='font-size: 2em; font-weight: bold; color: #3498db;'>{db_level:.1f} dBFS</div>"
         "<div style='background: #2c3e50; border-radius: 5px; overflow: hidden; height: 12px; margin-top: 10px;'>"
         f"<div style='width: {db_width}%; height: 100%; background: linear-gradient(90deg, #2ecc71, #f1c40f, #e74c3c); transition: width 0.1s;'></div>"
         "</div></div>",
@@ -908,6 +942,7 @@ def live_dashboard():
     if snapshot["last_ntfy_error"]:
         st.warning(f"Last ntfy error: {snapshot['last_ntfy_error']}")
 
+    st.caption("Top sound predictions over the last 30 seconds; only confidence ≥ 0.40 is drawn.")
     st.plotly_chart(
         build_prediction_figure(snapshot),
         width="stretch",
@@ -917,12 +952,12 @@ def live_dashboard():
     st.markdown(build_current_predictions_html(snapshot), unsafe_allow_html=True)
 
     st.markdown("---")
-    st.markdown("## 📋 Meow Time Event Log")
-    st.caption("Logs meow-labeled detections used for accumulation. Time is measured as continuous trigger coverage inside the rolling window.")
+    st.markdown("## 📋 Meow Detection Log")
+    st.caption("Each row is a counted meow detection used toward the alert threshold inside the rolling window.")
     if snapshot["event_log"]:
         st.dataframe(snapshot["event_log"], width="stretch", hide_index=True)
     else:
-        st.info("No meow-labeled detections counted yet.")
+        st.info("No meow detections counted yet.")
 
 
 live_dashboard()
