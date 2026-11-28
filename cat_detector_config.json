@@ -2,6 +2,7 @@
   "ntfy_topic": "maggimiau",
   "cat_name": "Maggi",
   "cat_labels_text": "Cat,Meow,Cat meowing,Caterwaul,Domestic animals,pets,fowl,Purr,Growling,Screaming,Yip,Whimper,Squeal,Screech",
+  "excluded_labels_text": "Silence\nInside, small room\nMechanical fan\nAir conditioning\nHum\nNoise\nEnvironmental noise\nMains hum\nWhite noise\nPink noise\nWind noise (microphone)",
   "cat_threshold": 0.4,
   "window_seconds": 600,
   "trigger_meow_seconds": 30,
@@ -13,5 +14,6 @@
   "noise_reduction_enabled": false,
   "hop_seconds": 0.5,
   "analysis_window_seconds": 1.0,
-  "graph_history_length": 120
+  "graph_history_length": 120,
+  "selected_input_device_id": ""
 }
