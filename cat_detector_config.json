@@ -1,0 +1,17 @@
+{
+  "ntfy_topic": "maggimiau",
+  "cat_name": "Maggi",
+  "cat_labels_text": "Cat,Meow,Cat meowing,Caterwaul,Domestic animals,pets,fowl,Purr,Growling,Screaming,Yip,Whimper,Squeal,Screech",
+  "cat_threshold": 0.4,
+  "window_seconds": 600,
+  "trigger_meow_seconds": 30,
+  "notify_cooldown_seconds": 600,
+  "min_gap_between_events": 0.8,
+  "priority": "max",
+  "tags": "cat,warning,sound",
+  "input_gain": 13.5,
+  "noise_reduction_enabled": false,
+  "hop_seconds": 0.5,
+  "analysis_window_seconds": 1.0,
+  "graph_history_length": 120
+}

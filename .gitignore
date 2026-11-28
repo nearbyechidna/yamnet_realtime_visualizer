@@ -1,0 +1,5 @@
+yamnet/yamnet.h5
+__pycache__/
+*.pyc
+venv/
+.venv/
