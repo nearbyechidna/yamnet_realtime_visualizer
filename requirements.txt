@@ -1,7 +1,8 @@
-tensorflow>=2.10.0
+tensorflow>=2.16.0
+tf-keras>=2.16.0
 numpy>=1.19.2
 pyaudio>=0.2.11
-streamlit>=1.37.0
+streamlit>=1.49.0
 plotly>=5.0.0
 psutil>=5.9.0
 GPUtil>=1.4.0

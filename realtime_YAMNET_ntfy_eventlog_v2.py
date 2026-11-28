@@ -3,9 +3,15 @@ import json
 import os
 import threading
 import time
+import wave
 from collections import deque
 from datetime import datetime, timedelta
 from urllib.parse import quote
+
+# YAMNet is defined with the legacy tf.keras API. This must be set before
+# TensorFlow is imported anywhere in the process. requirements.txt installs the
+# matching tf-keras package; the .bat launchers set this too.
+os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
 
 import GPUtil
 import noisereduction_algo as nr
@@ -20,23 +26,41 @@ from yamnet import params, yamnet as yamnet_model
 
 NTFY_TOPIC_DEFAULT = "maggimiau"
 DEFAULT_CAT_LABELS = "Cat,Meow,Cat meowing,Caterwaul,Animal,Domestic animals,pets,fowl,Purr,Growling,Screaming,Yip,Whimper,Squeal,Screech,Roaring cats (lions, tigers),Cricket,Bird vocalization, bird call, bird song"
+DEFAULT_EXCLUDED_LABELS_TEXT = (
+    "Silence\n"
+    "Inside, small room\n"
+    "Mechanical fan\n"
+    "Air conditioning\n"
+    "Hum\n"
+    "Noise\n"
+    "Environmental noise\n"
+    "Mains hum\n"
+    "White noise\n"
+    "Pink noise\n"
+    "Wind noise (microphone)"
+)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "cat_detector_config.json")
 YAMNET_DIR = os.path.join(BASE_DIR, "yamnet")
 MODEL_PATH = os.path.join(YAMNET_DIR, "yamnet.h5")
 CLASS_MAP_PATH = os.path.join(YAMNET_DIR, "yamnet_class_map.csv")
+MEOW_CLIPS_DIR = os.path.join(BASE_DIR, "meow_clips")
 
 ANALYSIS_WINDOW_SECONDS = 1.0
 HOP_SECONDS = 0.5
 DEFAULT_GRAPH_HISTORY_LENGTH = 120
 GRAPH_WINDOW_SECONDS = 30.0
+MEOW_CLIP_SECONDS = 3.0
+MAX_SAVED_MEOW_CLIPS = 50
+DISPLAY_SMOOTHING_WINDOW = 3
 UI_REFRESH_SECONDS = 0.5
 
 DEFAULT_CONFIG = {
     "ntfy_topic": NTFY_TOPIC_DEFAULT,
     "cat_name": "Maggi",
     "cat_labels_text": DEFAULT_CAT_LABELS,
+    "excluded_labels_text": DEFAULT_EXCLUDED_LABELS_TEXT,
     "cat_threshold": 0.05,
     "window_seconds": 60,
     "trigger_meow_seconds": 5,
@@ -49,6 +73,7 @@ DEFAULT_CONFIG = {
     "hop_seconds": HOP_SECONDS,
     "analysis_window_seconds": ANALYSIS_WINDOW_SECONDS,
     "graph_history_length": DEFAULT_GRAPH_HISTORY_LENGTH,
+    "selected_input_device_id": "",
 }
 CONFIG_KEYS = tuple(DEFAULT_CONFIG.keys())
 STATE_CONFIG_KEYS = CONFIG_KEYS + ("selected_input_device",)
@@ -76,6 +101,20 @@ def save_config():
         st.sidebar.error(f"Could not save config: {e}")
 
 
+def save_device_preference(device_id):
+    """Persist only the microphone choice so it survives restarts."""
+    try:
+        data = {}
+        if os.path.exists(CONFIG_FILE):
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        data["selected_input_device_id"] = device_id
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception as e:
+        st.sidebar.warning(f"Could not remember microphone selection: {e}")
+
+
 def send_ntfy(topic, title, message, priority="high", tags="cat,loudspeaker"):
     topic = (topic or "").strip()
     if not topic:
@@ -95,6 +134,10 @@ def parse_cat_labels(text):
     return {label.strip() for label in (text or "").split(",") if label.strip()}
 
 
+def parse_excluded_labels(text):
+    return {label.strip() for label in (text or "").splitlines() if label.strip()}
+
+
 class SharedState:
     def __init__(self):
         self._lock = threading.RLock()
@@ -103,6 +146,8 @@ class SharedState:
         self.stop_event = threading.Event()
         self.error = None
         self.last_ntfy_error = None
+        self.last_ntfy_success_time = 0.0
+        self.last_ntfy_success_message = ""
         self.last_ntfy_time = 0.0
 
         self.history_predictions = deque()
@@ -110,8 +155,8 @@ class SharedState:
         self.meow_events = deque()
         self.trigger_intervals = deque()
         self.meow_event_log = deque(maxlen=200)
+        self.meow_clips = deque(maxlen=50)
 
-        self.alert_sent = False
         self.current_meow_start = None
         self.current_meow_last = None
 
@@ -161,7 +206,6 @@ class SharedState:
             self.meow_events.clear()
             self.trigger_intervals.clear()
             self.meow_event_log.clear()
-            self.alert_sent = False
             self.current_meow_start = None
             self.current_meow_last = None
             self.latest_scores = None
@@ -170,6 +214,10 @@ class SharedState:
             self.db_level = -120.0
             self.error = None
             self.last_ntfy_error = None
+            self.last_ntfy_success_time = 0.0
+            self.last_ntfy_success_message = ""
+            self.last_ntfy_time = 0.0
+            self.frames_processed = 0
 
     def clear_log(self):
         with self._lock:
@@ -182,6 +230,24 @@ class SharedState:
     def set_ntfy_error(self, message):
         with self._lock:
             self.last_ntfy_error = message
+            self.last_ntfy_success_time = 0.0
+            self.last_ntfy_success_message = ""
+
+    def set_ntfy_success(self, message=""):
+        with self._lock:
+            self.last_ntfy_error = None
+            self.last_ntfy_success_time = time.time()
+            self.last_ntfy_success_message = message
+
+    def add_meow_clip(self, path):
+        with self._lock:
+            self.meow_clips.appendleft(
+                {
+                    "path": str(path),
+                    "name": os.path.basename(str(path)),
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            )
 
     def record_stats(self, cpu_percent, memory_percent, gpu_stats):
         with self._lock:
@@ -263,24 +329,20 @@ class SharedState:
                     }
                 )
 
-            if meow_seconds >= trigger_required:
-                if not self.alert_sent and (now - self.last_ntfy_time) >= cooldown:
-                    self.alert_sent = True
-                    self.last_ntfy_time = now
-                    cat_name = str(cfg.get("cat_name", "Cat"))
-                    notify_payload = {
-                        "topic": cfg.get("ntfy_topic", NTFY_TOPIC_DEFAULT),
-                        "title": f"{cat_name} repeated meowing detected",
-                        "message": (
-                            f"{cat_name} was detected meowing for about {meow_seconds:.1f} seconds "
-                            f"within the last {int(window_seconds)} seconds. "
-                            f"Current label: {top_label}, confidence: {top_score:.3f}"
-                        ),
-                        "priority": cfg.get("priority", "high"),
-                        "tags": cfg.get("tags", "cat,warning,sound"),
-                    }
-            else:
-                self.alert_sent = False
+            if meow_seconds >= trigger_required and (now - self.last_ntfy_time) >= cooldown:
+                self.last_ntfy_time = now
+                cat_name = str(cfg.get("cat_name", "Cat"))
+                notify_payload = {
+                    "topic": cfg.get("ntfy_topic", NTFY_TOPIC_DEFAULT),
+                    "title": f"{cat_name} repeated meowing detected",
+                    "message": (
+                        f"{cat_name} was detected meowing for about {meow_seconds:.1f} seconds "
+                        f"within the last {int(window_seconds)} seconds. "
+                        f"Current label: {top_label}, confidence: {top_score:.3f}"
+                    ),
+                    "priority": cfg.get("priority", "high"),
+                    "tags": cfg.get("tags", "cat,warning,sound"),
+                }
 
         return notify_payload
 
@@ -294,6 +356,8 @@ class SharedState:
                 "stopped": self.stop_event.is_set(),
                 "error": self.error,
                 "last_ntfy_error": self.last_ntfy_error,
+                "last_ntfy_success_time": self.last_ntfy_success_time,
+                "last_ntfy_success_message": self.last_ntfy_success_message,
                 "db_level": self.db_level,
                 "latest_scores": self.latest_scores,
                 "top_label": self.latest_top_label,
@@ -303,6 +367,7 @@ class SharedState:
                 "history_predictions": list(self.history_predictions),
                 "history_timestamps": list(self.history_timestamps),
                 "event_log": [dict(entry) for entry in self.meow_event_log],
+                "meow_clips": [dict(clip) for clip in self.meow_clips],
                 "cpu_percent": self.cpu_percent,
                 "memory_percent": self.memory_percent,
                 "gpu_stats": self.gpu_stats,
@@ -320,9 +385,13 @@ class AudioWorker(threading.Thread):
         self._stream = None
         self._stream_key = None
         self._ring_buffer = None
+        self._clip_buffer = np.zeros(int(round(params.SAMPLE_RATE * MEOW_CLIP_SECONDS)), dtype=np.float32)
+        self._clip_len = int(round(params.SAMPLE_RATE * MEOW_CLIP_SECONDS))
         self._noise_reducer = None
         self._last_stats_time = 0.0
         self._last_hop_len = None
+        os.makedirs(MEOW_CLIPS_DIR, exist_ok=True)
+        self._prune_meow_clips()
 
     def run(self):
         try:
@@ -407,6 +476,11 @@ class AudioWorker(threading.Thread):
         gain_db = float(cfg.get("input_gain", 0.0))
         gain_linear = 10 ** (gain_db / 20)
         model_input = np.clip(self._ring_buffer * gain_linear, -1.0, 1.0).astype(np.float32)
+        clip_samples = np.clip(new_samples * gain_linear, -1.0, 1.0).astype(np.float32)
+        if clip_samples.size >= self._clip_len:
+            self._clip_buffer = clip_samples[-self._clip_len:].copy()
+        else:
+            self._clip_buffer = np.concatenate((self._clip_buffer[clip_samples.size:], clip_samples))
 
         scores, _ = self.model(np.expand_dims(model_input, axis=0))
         predictions = np.asarray(scores.numpy())
@@ -416,8 +490,12 @@ class AudioWorker(threading.Thread):
 
         notify_payload = self.state.record_frame(window_scores, self.class_names, db_level, time.time())
         if notify_payload is not None:
+            clip_path = self._save_meow_clip()
+            if clip_path is not None:
+                self.state.add_meow_clip(clip_path)
             try:
                 send_ntfy(**notify_payload)
+                self.state.set_ntfy_success(notify_payload.get("title", ""))
             except Exception as e:
                 self.state.set_ntfy_error(f"{type(e).__name__}: {e}")
 
@@ -446,6 +524,41 @@ class AudioWorker(threading.Thread):
 
     def _reset_audio_buffers(self, window_len):
         self._ring_buffer = np.zeros(window_len, dtype=np.float32)
+        self._clip_buffer = np.zeros(self._clip_len, dtype=np.float32)
+
+    def _save_meow_clip(self):
+        try:
+            stamp = datetime.now()
+            name = stamp.strftime("meow_%Y%m%d_%H%M%S_") + f"{stamp.microsecond // 1000:03d}.wav"
+            path = os.path.join(MEOW_CLIPS_DIR, name)
+            samples = np.nan_to_num(self._clip_buffer, nan=0.0, posinf=0.0, neginf=0.0)
+            pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+            with wave.open(path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(params.SAMPLE_RATE)
+                wf.writeframes(pcm.tobytes())
+            self._prune_meow_clips()
+            return path
+        except Exception:
+            return None
+
+    def _prune_meow_clips(self):
+        """Keep only the newest MAX_SAVED_MEOW_CLIPS clip files on disk."""
+        try:
+            clips = [
+                entry
+                for entry in os.scandir(MEOW_CLIPS_DIR)
+                if entry.is_file() and entry.name.startswith("meow_") and entry.name.endswith(".wav")
+            ]
+        except OSError:
+            return
+        clips.sort(key=lambda entry: entry.name, reverse=True)
+        for entry in clips[MAX_SAVED_MEOW_CLIPS:]:
+            try:
+                os.remove(entry.path)
+            except OSError:
+                pass
 
     def _close_stream(self):
         if self._stream is not None:
@@ -495,6 +608,7 @@ def list_input_devices():
                     {
                         "index": index,
                         "name": info["name"],
+                        "host_api": audio.get_host_api_info_by_index(info["hostApi"])["name"],
                         "channels": int(info["maxInputChannels"]),
                         "sample_rate": int(info["defaultSampleRate"]),
                     }
@@ -530,6 +644,22 @@ def load_class_names():
     return yamnet_model.class_names(CLASS_MAP_PATH)
 
 
+@st.cache_resource(show_spinner=False)
+def get_shared_state():
+    """One detector state shared by every browser session/tab."""
+    return SharedState()
+
+
+@st.cache_resource(show_spinner=False)
+def get_worker():
+    """One audio worker for the whole app, so extra tabs cannot open extra mic streams."""
+    state = get_shared_state()
+    model, _ = load_model()
+    worker = AudioWorker(state, model, load_class_names())
+    worker.start()
+    return worker
+
+
 st.set_page_config(
     page_title="Real-time Sound Event Detection",
     layout="wide",
@@ -547,10 +677,6 @@ if "is_running" not in st.session_state:
     st.session_state.is_running = True
 if "selected_input_device" not in st.session_state:
     st.session_state.selected_input_device = None
-if "worker_state" not in st.session_state:
-    st.session_state.worker_state = SharedState()
-if "worker" not in st.session_state:
-    st.session_state.worker = None
 
 with st.sidebar:
     st.title("Settings")
@@ -565,18 +691,46 @@ with st.sidebar:
     st.subheader("Audio Input")
     input_devices = list_input_devices()
     if input_devices:
-        labels = [f"{d['name']} ({d['channels']} ch, {d['sample_rate']} Hz)" for d in input_devices]
+        labels = [
+            f"{d['name']} ({d['host_api']}, {d['channels']} ch, {d['sample_rate']} Hz)"
+            for d in input_devices
+        ]
         label_to_index = {label: device["index"] for label, device in zip(labels, input_devices)}
-        current_index = st.session_state.selected_input_device
-        current_label = next((label for label, index in label_to_index.items() if index == current_index), labels[0])
+        device_id_by_index = {
+            device["index"]: f"{device['host_api']}|{device['name']}" for device in input_devices
+        }
+
+        saved_id = str(st.session_state.get("selected_input_device_id") or "")
+        saved_index = st.session_state.selected_input_device
+        current_index = next(
+            (d["index"] for d in input_devices if device_id_by_index[d["index"]] == saved_id),
+            None,
+        )
+        if current_index is None and saved_index in device_id_by_index:
+            current_index = saved_index
+        if current_index is None:
+            current_index = input_devices[0]["index"]
+        current_label = next(
+            label for label, index in label_to_index.items() if index == current_index
+        )
+
+        # Forget a stale widget value if that device disappeared since the last run.
+        if "input_device_select" in st.session_state and st.session_state.input_device_select not in labels:
+            del st.session_state["input_device_select"]
+
         selected_label = st.selectbox(
             "Microphone / Input Device",
             labels,
             index=labels.index(current_label),
             key="input_device_select",
-            help="The audio device the detector listens to. Choose the microphone closest to the cat.",
+            help="The audio device the detector listens to. Choose the microphone closest to the cat. Your choice is remembered.",
         )
-        st.session_state.selected_input_device = label_to_index[selected_label]
+        selected_index = label_to_index[selected_label]
+        st.session_state.selected_input_device = selected_index
+        if selected_label != current_label:
+            selected_id = device_id_by_index[selected_index]
+            st.session_state.selected_input_device_id = selected_id
+            save_device_preference(selected_id)
     else:
         st.error("No audio input devices found")
         st.session_state.selected_input_device = None
@@ -622,6 +776,12 @@ with st.sidebar:
     )
 
     st.subheader("Predictions Chart")
+    st.session_state.excluded_labels_text = st.text_area(
+        "Hidden Prediction Labels",
+        value=st.session_state.excluded_labels_text,
+        height=140,
+        help="One YAMNet label per line. These labels are hidden from the graph and Latest Sound Predictions bars.",
+    )
     st.caption(f"The graph shows the last {GRAPH_WINDOW_SECONDS:.0f} seconds and only confidence ≥ 0.40.")
 
     st.subheader("Alert Settings")
@@ -694,14 +854,30 @@ with st.sidebar:
         help="Comma-separated ntfy emoji/tag shortcodes shown with the notification.",
     )
 
+    if st.button("Send Test Notification", help="Sends a test ntfy message using the current topic, cat name, priority, and tags."):
+        cat_name = st.session_state.cat_name or "Cat"
+        try:
+            send_ntfy(
+                topic=st.session_state.ntfy_topic,
+                title=f"{cat_name} test notification",
+                message=f"This is a test notification from {cat_name}. If you can see this, ntfy alerts are working.",
+                priority=st.session_state.priority,
+                tags=st.session_state.tags or "cat,warning,sound",
+            )
+            get_shared_state().set_ntfy_success(f"{cat_name} test notification")
+            st.success("Test notification sent")
+        except Exception as e:
+            get_shared_state().set_ntfy_error(f"{type(e).__name__}: {e}")
+            st.error(f"Test notification failed: {e}")
+
     col1, col2 = st.columns(2)
     with col1:
         if st.button("Save Settings", help="Save these settings to cat_detector_config.json for the next launch."):
             save_config()
             st.success("Saved")
     with col2:
-        if st.button("Reset Meow Counters", help="Clear accumulated meow time and the event log without changing settings."):
-            st.session_state.worker_state.reset_detection()
+        if st.button("Reset Meow Counters", help="Clear accumulated meow time, the event log, and the alert cooldown without changing settings."):
+            get_shared_state().reset_detection()
             st.success("Reset")
 
 
@@ -711,26 +887,23 @@ st.sidebar.success(f"Model ready: YAMNet on {yamnet_device}")
 
 
 def sync_worker():
-    state = st.session_state.worker_state
+    state = get_shared_state()
     cfg = {key: st.session_state.get(key, DEFAULT_CONFIG[key]) for key in CONFIG_KEYS}
     cfg["selected_input_device"] = st.session_state.get("selected_input_device")
     state.update_config(cfg)
     state.set_paused(not st.session_state.is_running or st.session_state.selected_input_device is None)
 
-    worker = st.session_state.worker
-    if st.session_state.selected_input_device is None:
-        return state, worker
-    if worker is None or not worker.is_alive():
-        worker = AudioWorker(state, yamnet, yamnet_classes)
-        st.session_state.worker = worker
-        worker.start()
+    worker = get_worker()
+    if not worker.is_alive():
+        # The worker exits if PyAudio/model startup failed; retry on the next rerun.
+        get_worker.clear()
+        worker = get_worker()
     return state, worker
 
 
-state, worker = sync_worker()
+sync_worker()
 
 
-EXCLUDED_GRAPH_LABELS = {"Silence", "Inside, small room"}
 LINE_PALETTE = [
     "#e74c3c", "#3498db", "#2ecc71", "#f1c40f", "#9b59b6",
     "#1abc9c", "#e67e22", "#34495e", "#ff6b81", "#00cec9",
@@ -765,11 +938,26 @@ def downsample_for_display(timestamps, values, max_points=150):
     return [timestamps[i] for i in indices], [values[i] for i in indices]
 
 
+def moving_average(values, window):
+    if window <= 1 or not values:
+        return list(values)
+    half = window // 2
+    out = []
+    for i in range(len(values)):
+        start = max(0, i - half)
+        end = min(len(values), i + half + 1)
+        out.append(sum(values[start:end]) / (end - start))
+    return out
+
+
 def get_chart_series(snapshot):
     history_predictions = snapshot["history_predictions"]
     if not history_predictions:
         return []
 
+    excluded = parse_excluded_labels(
+        snapshot["config"].get("excluded_labels_text", DEFAULT_CONFIG["excluded_labels_text"])
+    )
     all_preds = np.vstack(history_predictions)
     max_scores = all_preds.max(axis=0)
     series = []
@@ -778,7 +966,7 @@ def get_chart_series(snapshot):
         if score < CHART_MIN_SCORE:
             break
         class_name = str(yamnet_classes[idx])
-        if class_name in EXCLUDED_GRAPH_LABELS:
+        if class_name in excluded:
             continue
         series.append((class_name, int(idx)))
         if len(series) >= CHART_MAX_SERIES:
@@ -797,10 +985,9 @@ def build_prediction_figure(snapshot):
         series = get_chart_series(snapshot)
         for color_idx, (class_name, idx) in enumerate(series):
             yshift = (color_idx - (len(series) - 1) / 2) * 12
-            values = [
-                float(pred[idx]) if float(pred[idx]) >= CHART_MIN_SCORE else None
-                for pred in history_predictions
-            ]
+            raw_values = [float(pred[idx]) for pred in history_predictions]
+            smoothed_values = moving_average(raw_values, DISPLAY_SMOOTHING_WINDOW)
+            values = [v if v >= CHART_MIN_SCORE else None for v in smoothed_values]
             color = LINE_PALETTE[color_idx % len(LINE_PALETTE)]
             display_timestamps, display_values = downsample_for_display(timestamps, values, max_points=150)
             fig.add_trace(
@@ -860,6 +1047,7 @@ def build_prediction_figure(snapshot):
 
 def build_current_predictions_html(snapshot):
     cfg = snapshot["config"]
+    excluded = parse_excluded_labels(cfg.get("excluded_labels_text", DEFAULT_CONFIG["excluded_labels_text"]))
     latest_scores = snapshot.get("latest_scores")
     pred_html = "<div style='font-family: inherit;'>"
     pred_html += "<h3>Latest Sound Predictions</h3>"
@@ -881,8 +1069,15 @@ def build_current_predictions_html(snapshot):
         pred_html += "</div>"
         return pred_html
 
-    latest_prediction = np.asarray(latest_scores)
-    top5i = np.argsort(-latest_prediction)[:5]
+    history = snapshot.get("history_predictions") or []
+    if history:
+        latest_prediction = np.mean(
+            np.asarray(history[-DISPLAY_SMOOTHING_WINDOW:], dtype=np.float32), axis=0
+        )
+    else:
+        latest_prediction = np.asarray(latest_scores, dtype=np.float32)
+    ranked = [i for i in np.argsort(-latest_prediction) if str(yamnet_classes[i]) not in excluded]
+    top5i = ranked[:5]
     for i in top5i:
         confidence = float(latest_prediction[i])
         label = html.escape(str(yamnet_classes[i]))
@@ -906,7 +1101,7 @@ def build_current_predictions_html(snapshot):
 
 @st.fragment(run_every=timedelta(seconds=UI_REFRESH_SECONDS))
 def live_dashboard():
-    snapshot = st.session_state.worker_state.get_snapshot()
+    snapshot = get_shared_state().get_snapshot()
 
     st.subheader("Live Status")
     cols = st.columns(4)
@@ -941,6 +1136,10 @@ def live_dashboard():
         st.error(snapshot["error"])
     if snapshot["last_ntfy_error"]:
         st.warning(f"Last ntfy error: {snapshot['last_ntfy_error']}")
+    if snapshot.get("last_ntfy_success_time"):
+        ok_time = time.strftime("%H:%M:%S", time.localtime(snapshot["last_ntfy_success_time"]))
+        ok_msg = snapshot.get("last_ntfy_success_message") or "alert"
+        st.caption(f"Last ntfy alert sent: {ok_msg} at {ok_time}")
 
     st.caption("Top sound predictions over the last 30 seconds; only confidence ≥ 0.40 is drawn.")
     st.plotly_chart(
@@ -958,6 +1157,20 @@ def live_dashboard():
         st.dataframe(snapshot["event_log"], width="stretch", hide_index=True)
     else:
         st.info("No meow detections counted yet.")
+
+    st.markdown("---")
+    st.markdown("## 🎙️ Meow Clips")
+    st.caption("Audio saved when an alert triggers (last ~3s), listed newest first for this session.")
+    clips = snapshot.get("meow_clips", [])
+    if clips:
+        for clip in clips:
+            if os.path.exists(clip["path"]):
+                st.audio(clip["path"])
+            else:
+                st.warning(f"Clip file missing: {clip['name']}")
+            st.caption(f"{clip['name']} — {clip['timestamp']}")
+    else:
+        st.info("No meow clips recorded yet this session.")
 
 
 live_dashboard()

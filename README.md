@@ -1,140 +1,137 @@
-# Realtime YAMNET Sound Event Detection 🎤 🔊
+# Maggi Cat Sound Detector
 
-A real-time Sound Event Detection (SED) system powered by [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet), utilizing your device's microphone for continuous audio analysis, with support for noise reduction and input gain preprocessing.
+Real-time cat meow detection with YAMNet, a Streamlit dashboard, DTLN noise reduction, and ntfy alerts.
 
-![Screenshot of the application in action](./Screenshot.png)
+![Screenshot of the application](./Screenshot.png)
 
-## Overview 🎯
+## What it does
 
-This application performs real-time sound event detection using Google's YAMNet deep neural network model, which can identify 521 different audio events. The system processes audio input every second and displays the top 5 most probable sound events it detects through an interactive Streamlit interface.
+- Listens to a selected microphone at 16 kHz mono.
+- Runs YAMNet every `hop_seconds` on the last `analysis_window_seconds` of audio.
+- Counts how much meow-label time accumulates inside a rolling window.
+- Sends an ntfy alert after the required meow seconds are reached, then respects a cooldown.
+- Saves the last ~3 seconds of audio to `meow_clips/` when an alert triggers.
+- Shows live microphone level, a 30-second predictions graph, latest predictions, meow log, and session clips with playback.
 
-## Features ✨
+## Architecture
 
-- 🎧 Real-time audio processing using PyAudio
-- 🤖 Continuous sound event detection using YAMNet
-- 📊 Display of top 5 detected sound events with confidence scores
-- 🎵 Support for 521 different audio event classes
-- ⚡ Low-latency processing (1-second intervals)
-- 🔇 Noise reduction capabilities using DTLN
-- 🎚️ Adjustable input gain control
-- 📈 Interactive visualizations with Streamlit
-- 📊 Real-time spectrograms and prediction graphs
-
-## Prerequisites 🛠️
-
-- Python 3.9 or higher
-- PyAudio
-- TensorFlow 2.x
-- NumPy
-
-## Installation 📥
-
-1. Clone this repository:
-```bash
-git clone https://github.com/yourusername/realtime_YAMNET.git
-cd realtime_YAMNET
+```mermaid
+flowchart LR
+    Mic[Microphone] --> PA[PyAudio 16 kHz mono]
+    PA --> NR{Noise reduction?}
+    NR -- yes --> DTLN[DTLN NoiseReducerStream]
+    NR -- no --> BUF[Hop buffer]
+    DTLN --> BUF
+    BUF --> GAIN[Input gain + clip]
+    GAIN --> YAM[TensorFlow YAMNet]
+    YAM --> DET[Detection state machine]
+    DET --> NTFY[ntfy.sh alert]
+    DET --> CLIP[meow_clips/*.wav]
+    YAM --> UI[Streamlit dashboard]
 ```
 
-2. Create and activate a virtual environment (recommended):
+## Install
+
+Python 3.10+ is recommended.
+
 ```bash
+git clone https://github.com/nearbyechidna/yamnet_realtime_visualizer.git
+cd yamnet_realtime_visualizer
 python -m venv venv
-source venv/bin/activate  # On Windows use: venv\Scripts\activate
-```
-
-3. Install required packages:
-```bash
+venv\Scripts\activate        # Windows
+# source venv/bin/activate   # macOS/Linux
 pip install -r requirements.txt
 ```
 
-The required packages are listed in `requirements.txt`.
+`requirements.txt` includes `tf-keras`, which YAMNet needs because it uses the legacy `tf.keras` API. The app sets `TF_USE_LEGACY_KERAS=1` itself before importing TensorFlow, and the `.bat` launchers set it too.
 
-4. Download the pre-trained YAMNet model:
+Download the YAMNet model and place it at `yamnet/yamnet.h5`:
+
 ```bash
-# Download manually from Google Storage
 wget https://storage.googleapis.com/audioset/yamnet.h5
-# Place the downloaded file in the yamnet folder
 mv yamnet.h5 yamnet/
 ```
 
-## Usage 🚀
+`yamnet/yamnet.h5` is gitignored because it is a large model file.
 
-Launch the Streamlit application with:
-```bash
-streamlit run realtime_YAMNET_ntfy_eventlog_v2.py
+## Run
+
+Windows:
+
+```bat
+Maggi Detector.bat
 ```
 
-Or
+or:
 
-```bash
-python -m streamlit run realtime_YAMNET_ntfy_eventlog_v2.py
+```bat
+run.bat
 ```
 
-On Windows you can also use `run.bat` or `Maggi Detector.bat`.
+Manual:
 
-The application will open in your default web browser with:
-- Real-time spectrogram visualization
-- Audio input device selection
-- Noise reduction toggle
-- Input gain control slider
-- System resource monitoring
-- Live prediction confidence scores
+```bash
+python -m streamlit run realtime_YAMNET_ntfy_eventlog_v2.py --server.headless true
+```
 
-## How It Works 🔍
+Then open `http://localhost:8501`.
 
-1. The system captures audio input through your device's microphone using PyAudio
-2. Audio is processed in 1-second segments
-3. Optional noise reduction is applied using DTLN
-4. Input gain adjustment is applied if specified
-5. YAMNet analyzes the audio segment and produces probability scores for 521 different sound events
-6. Results are displayed in real-time through the Streamlit interface
-7. Interactive graphs update continuously to show detection history
+## Configuration
 
-## Supported Sound Events 🔉
+Settings are edited in the sidebar and saved with **Save Settings** to `cat_detector_config.json`. The microphone choice is remembered automatically.
 
-YAMNet can detect 521 different audio events from the [AudioSet ontology](https://research.google.com/audioset/), including:
-- 🗣️ Human sounds (speech, whistling, laughing)
-- 🐾 Animal sounds (dog barking, cat meowing, bird songs)
-- 🎸 Musical instruments
-- 🚗 Vehicle sounds
-- 🌳 Environmental sounds
-- And many more...
+| Key | Meaning |
+| --- | --- |
+| `ntfy_topic` | ntfy.sh topic/channel for alerts. Subscribe to this in the ntfy app. |
+| `cat_name` | Name used in notification titles/messages. |
+| `cat_labels_text` | Comma-separated YAMNet labels counted as meowing. |
+| `excluded_labels_text` | Newline-separated YAMNet labels hidden from the graph and Latest Sound Predictions bars. |
+| `cat_threshold` | Minimum confidence for a trigger label to count. Lower = more sensitive, more false positives. |
+| `window_seconds` | Rolling window used to count meow time. |
+| `trigger_meow_seconds` | Required meow seconds inside the window before alerting. |
+| `notify_cooldown_seconds` | Minimum seconds between ntfy alerts. |
+| `min_gap_between_events` | Short dropouts shorter than this still count as continuous meowing; also spaces log entries. |
+| `priority` / `tags` | ntfy priority and emoji/tag shortcodes. |
+| `input_gain` | dB boost applied before YAMNet. Increase if meows are too quiet; watch for clipping on Microphone Level. |
+| `noise_reduction_enabled` | Enables DTLN noise reduction before inference. Uses more CPU. |
+| `hop_seconds` | How often a new inference runs. Smaller = smoother/more CPU. |
+| `analysis_window_seconds` | Seconds of audio analyzed per inference. Keep near 1.0s. |
+| `graph_history_length` | Internal max stored points; the chart still displays only the last 30 seconds. |
+| `selected_input_device_id` | Last microphone (host API + name), restored automatically when available. |
 
-## Troubleshooting 🔧
+## How detection works
 
-Common issues and solutions:
+1. PyAudio captures mono 16 kHz audio and appends each hop to a ring buffer.
+2. Optional DTLN noise reduction runs once per new hop, preserving LSTM state.
+3. The analysis window is gained, clipped to `[-1, 1]`, and fed to YAMNet.
+4. For each frame, the maximum patch score per class is kept.
+5. If the top label is in `cat_labels_text` and its score is at least `cat_threshold`, the current meow interval extends.
+6. Dropouts shorter than `min_gap_between_events` are bridged; intervals older than `window_seconds` expire.
+7. `meow_seconds` is the total trigger coverage inside the rolling window.
+8. When `meow_seconds >= trigger_meow_seconds` and `notify_cooldown_seconds` has elapsed since the last alert, the app sends ntfy and saves a WAV clip. While meow time stays above the threshold, alerts repeat once per cooldown.
 
-1. **PyAudio installation fails**:
-   - On Ubuntu/Debian: `sudo apt-get install python3-pyaudio`
-   - On Windows: `pip install pipwin && pipwin install pyaudio`
-   - On macOS: `brew install portaudio && pip install pyaudio`
+## Notes
 
-2. **CUDA/GPU issues**:
-   - Ensure CUDA toolkit and cuDNN are properly installed
-   - Check TensorFlow GPU support with `tf.test.is_built_with_cuda()`
+- TensorFlow GPU is not available on native Windows for TF >= 2.11, so this app runs on CPU.
+- `meow_clips/` is gitignored; clips are local review files only. The newest 50 clips are kept and older ones are pruned automatically.
+- The predictions graph shows only the last 30 seconds, confidence >= 0.40, after light display smoothing.
 
-3. **Streamlit interface not loading**:
-   - Check if Streamlit is properly installed: `pip install streamlit`
-   - Verify you're using the correct command to run the application
-   - Try clearing your browser cache
+## Troubleshooting
 
-## License 📄
+- **No audio devices:** check Windows microphone permissions and select a device in the sidebar.
+- **Model missing:** ensure `yamnet/yamnet.h5` exists.
+- **`KerasTensor cannot be used as input to a TensorFlow function`:** install `tf-keras` (`pip install -r requirements.txt`) and make sure `TF_USE_LEGACY_KERAS=1` is set before TensorFlow starts. The app and the `.bat` launchers set it automatically.
+- **No ntfy alerts:** subscribe to the configured topic in the ntfy app and use **Send Test Notification**.
+- **Too many/few detections:** adjust `cat_threshold`, `trigger_meow_seconds`, `window_seconds`, and `cat_labels_text`.
+- **High CPU:** increase `hop_seconds`, disable noise reduction, or keep `analysis_window_seconds` near 1.0s.
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+## License
 
-## Acknowledgments 🙏
+MIT — see `LICENSE`.
+
+## Acknowledgments
 
 - [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) by Google Research
-- [AudioSet](https://research.google.com/audioset/) project
-- [realtime_YAMNET](https://github.com/SangwonSUH/realtime_YAMNET) original fork
+- [AudioSet](https://research.google.com/audioset/)
 - [DTLN](https://github.com/breizhn/DTLN) for noise reduction
-- [Streamlit](https://streamlit.io/) for the interactive interface
-
-## Contributing 🤝
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-1. Fork the repository
-2. Create your feature branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+- [Streamlit](https://streamlit.io/) for the interface
